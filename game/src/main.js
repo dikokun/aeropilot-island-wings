@@ -1,134 +1,82 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// Frame loop and boot. Ocean shimmer and cloud drift run even on the menu
+// screen so the world behind the glass panels stays alive; physics, camera,
+// particles and HUD step every frame and no-op when they should.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+let lastFrameTime = performance.now();
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+function animate() {
+  requestAnimationFrame(animate);
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+  lastFrameTime = now;
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+  if (waterMesh && waterMesh.material.map) {
+    waterMesh.material.map.offset.x += dt * 0.06;
+    waterMesh.material.map.offset.y += dt * 0.04;
+  }
+  if (cloudGroup) {
+    cloudGroup.children.forEach((cluster) => {
+      cluster.position.x += dt * 3.5;
+      if (cluster.position.x > 6200) cluster.position.x = -1200;
+    });
+  }
+
+  updateFlightPhysics(dt);
+  updateCamera(dt);
+  updateParticles(dt);
+  updateHUD();
+
+  renderer.render(scene, camera);
+}
+
+// Screenshot staging for the entry's stills (?shot=<name>): each pose is a
+// real game state the physics would reach in play, set up directly so the
+// captures show genuine HUD, lighting and geometry.
+function stageShot(name) {
+  if (name === 'takeoff') {
+    startMission('island_hopper');
+    state.pos.set(240, 58, -6);
+    state.euler.set(0.13, -Math.PI / 2, 0, 'YXZ');
+    state.quat.setFromEuler(state.euler);
+    state.airspeed = 108;
+    state.throttle = 1;
+    state.engineRpm = 1;
+    state.gearAnim = 0.55;
+    state.onGround = false;
+    state.hasTakenOff = true;
+  } else if (name === 'rings') {
+    startMission('ring_slalom');
+    state.pos.set(520, 158, -95);
+    state.euler.set(0.02, -Math.PI / 2, -0.12, 'YXZ');
+    state.quat.setFromEuler(state.euler);
+  } else if (name === 'approach') {
+    startMission('island_hopper');
+    state.pos.set(3560, 62, -1448);
+    state.euler.set(-0.03, -Math.PI / 2, 0, 'YXZ');
+    state.quat.setFromEuler(state.euler);
+    state.airspeed = 92;
+    state.throttle = 0.34;
+    state.engineRpm = 0.4;
+    state.onGround = false;
+    state.hasTakenOff = true;
+    state.currentWptIndex = 4;
+  }
+  if (name !== 'menu') {
+    aircraft.position.copy(state.pos);
+    aircraft.quaternion.copy(state.quat);
+    const back = new THREE.Vector3(0, 4.4, 17.5).applyQuaternion(state.quat);
+    camera.position.copy(state.pos).add(back);
+    camera.lookAt(new THREE.Vector3(0, 1.2, -28).applyQuaternion(state.quat).add(state.pos));
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
-  }
-
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Block Dodger. Press Space or click to start.');
-  requestAnimationFrame(frame);
-}
-
-if (shot) runShot(shot);
-else runGame();
+window.onload = function () {
+  initScene();
+  setupEventListeners();
+  setupMission('island_hopper');
+  const shot = new URLSearchParams(window.location.search).get('shot');
+  if (shot) stageShot(shot);
+  animate();
+  window.__AP_READY__ = true;
+};

@@ -1,53 +1,124 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// Input wiring: keyboard flight controls and toggles, the clickable HUD
+// buttons, the draggable throttle quadrant, the mouse yoke, and the
+// drag-to-orbit inspection camera.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-
-export function createInput(target) {
-  let left = false;
-  let right = false;
-  let actions = 0;
-
-  window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
-  });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
+function setupEventListeners() {
+  window.addEventListener('resize', () => {
+    if (!renderer || !camera) return;
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
+  window.addEventListener('keydown', (e) => {
+    keys[e.code] = true;
+    if (state.screen !== 'playing') return;
+    if (e.code === 'KeyG') {
+      state.gearDown = !state.gearDown;
+      audio.gearServo(state.gearDown);
+      updateControlsUI();
+    } else if (e.code === 'KeyB') {
+      state.brakesActive = true;
+      updateControlsUI();
+    } else if (e.code === 'KeyC') {
+      state.cameraMode = (state.cameraMode + 1) % 3;
+      updateControlsUI();
+    } else if (e.code === 'KeyM') {
+      state.mouseYokeEnabled = !state.mouseYokeEnabled;
+      updateControlsUI();
+    } else if (e.code === 'KeyI') {
+      state.invertPitch = !state.invertPitch;
+      updateControlsUI();
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    keys[e.code] = false;
+    if (e.code === 'KeyB') {
+      state.brakesActive = false;
+      updateControlsUI();
+    }
+  });
+
+  const on = (id, fn) => document.getElementById(id).addEventListener('click', fn);
+  on('btn-cam', () => {
+    state.cameraMode = (state.cameraMode + 1) % 3;
+    updateControlsUI();
+  });
+  on('btn-mouse-yoke', () => {
+    state.mouseYokeEnabled = !state.mouseYokeEnabled;
+    updateControlsUI();
+  });
+  on('btn-invert-pitch', () => {
+    state.invertPitch = !state.invertPitch;
+    updateControlsUI();
+  });
+  on('btn-airspawn', airSpawnFreeFlight);
+  on('btn-sound', (e) => {
+    audio.boot();
+    e.currentTarget.textContent = audio.toggleMute() ? '🔊' : '🔇';
+  });
+  on('btn-menu', returnToMenu);
+  on('btn-gear', () => {
+    state.gearDown = !state.gearDown;
+    audio.gearServo(state.gearDown);
+    updateControlsUI();
+  });
+  on('btn-brake', () => {
+    state.brakesActive = !state.brakesActive;
+    updateControlsUI();
+  });
+
+  // Throttle quadrant: drag (or tap) anywhere on the track to set power.
+  const track = document.getElementById('throttle-track');
+  const setFromPointer = (clientY) => {
+    const rect = track.getBoundingClientRect();
+    state.throttle = 1 - THREE.MathUtils.clamp((clientY - rect.top) / rect.height, 0, 1);
   };
+  track.addEventListener('mousedown', (e) => {
+    state.isDraggingThrottle = true;
+    setFromPointer(e.clientY);
+  });
+  track.addEventListener('touchstart', (e) => {
+    state.isDraggingThrottle = true;
+    if (e.touches[0]) setFromPointer(e.touches[0].clientY);
+  }, { passive: true });
+
+  window.addEventListener('mousemove', (e) => {
+    if (state.isDraggingThrottle) setFromPointer(e.clientY);
+    if (state.isDraggingOrbit && state.cameraMode === 2) {
+      state.orbitYaw -= (e.clientX - state.lastPointerX) * 0.008;
+      state.orbitPitch = THREE.MathUtils.clamp(
+        state.orbitPitch + (e.clientY - state.lastPointerY) * 0.008, -0.1, 1.2
+      );
+      state.lastPointerX = e.clientX;
+      state.lastPointerY = e.clientY;
+    }
+    if (state.mouseYokeEnabled && state.screen === 'playing') {
+      state.mouseNormX = (e.clientX / window.innerWidth) * 2 - 1;
+      state.mouseNormY = (e.clientY / window.innerHeight) * 2 - 1;
+      const cursor = document.getElementById('mouse-yoke-cursor');
+      cursor.style.left = `${e.clientX}px`;
+      cursor.style.top = `${e.clientY}px`;
+    }
+  });
+
+  window.addEventListener('touchmove', (e) => {
+    if (state.isDraggingThrottle && e.touches[0]) setFromPointer(e.touches[0].clientY);
+  }, { passive: true });
+
+  const endDrag = () => {
+    state.isDraggingThrottle = false;
+    state.isDraggingOrbit = false;
+  };
+  window.addEventListener('mouseup', endDrag);
+  window.addEventListener('touchend', endDrag);
+
+  document.getElementById('game-canvas').addEventListener('mousedown', (e) => {
+    if (state.cameraMode === 2) {
+      state.isDraggingOrbit = true;
+      state.lastPointerX = e.clientX;
+      state.lastPointerY = e.clientY;
+    }
+  });
 }
