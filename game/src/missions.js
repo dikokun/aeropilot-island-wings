@@ -146,9 +146,7 @@ function triggerMissionEnd(success, title, subtitle) {
   const badgeEl = document.getElementById('result-badge');
   iconEl.textContent = success ? '🏆' : '💥';
   badgeEl.textContent = success ? 'MISSION ACCOMPLISHED' : 'FLIGHT TERMINATED';
-  badgeEl.className = success
-    ? 'inline-block text-xs font-mono font-bold uppercase tracking-widest px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 mb-2'
-    : 'inline-block text-xs font-mono font-bold uppercase tracking-widest px-3 py-1 rounded-full bg-rose-500/20 text-rose-300 border border-rose-400/30 mb-2';
+  badgeEl.className = success ? 'result-badge success' : 'result-badge failure';
   document.getElementById('result-title').textContent = title;
   document.getElementById('result-subtitle').textContent = subtitle;
 
